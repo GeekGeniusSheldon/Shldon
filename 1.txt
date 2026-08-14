@@ -1,1 +1,0 @@
-https://huggingface.co/SexGod1979/PinkCherry_NSFW_LTX23/blob/main/v1.8/PinkCherry_FineTune_int8_v1_8_LTX23.safetensors
