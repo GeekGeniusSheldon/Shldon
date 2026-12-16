@@ -2,6 +2,10 @@ name: Analyze TotK 1.1.0 Blood Moon code
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "main.7z"
+      - ".github/workflows/analyze-bloodmoon.yml"
 
 permissions:
   contents: read
