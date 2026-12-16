@@ -1,0 +1,71 @@
+name: Analyze TotK 1.1.0 Blood Moon code
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install extraction and disassembly tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full python3-pip
+          python3 -m pip install --break-system-packages capstone
+
+      - name: Extract main.7z
+        run: |
+          mkdir -p work
+          7z x main.7z -owork -y
+          echo "Extracted files:"
+          find work -type f -printf '%p %s bytes\n' | sort
+
+      - name: Disassemble target regions
+        run: |
+          cat > work/analyze.py <<'PY'
+          from pathlib import Path
+          import hashlib
+          from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+
+          root = Path("work")
+          candidates = [p for p in root.rglob("*") if p.is_file() and p.name.lower() == "main"]
+          if not candidates:
+              candidates = [p for p in root.rglob("*") if p.is_file() and p.stat().st_size > 10_000_000]
+          if not candidates:
+              raise SystemExit("Could not identify the extracted main executable.")
+
+          target = max(candidates, key=lambda p: p.stat().st_size)
+          data = target.read_bytes()
+          md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+          md.detail = True
+
+          with open("work/bloodmoon-analysis.txt", "w", encoding="utf-8") as out:
+              out.write(f"Input: {target}\nSize: {len(data)} bytes\nSHA256: {hashlib.sha256(data).hexdigest()}\n")
+              out.write("Offsets below are file offsets, interpreted as AArch64 instructions.\n")
+              for base in (0x027F8D10, 0x02810D50):
+                  out.write(f"\n===== 0x{base:08X} (±0x80 bytes) =====\n")
+                  start = max(0, base - 0x80)
+                  end = min(len(data), base + 0x80)
+                  start -= start % 4
+                  for ins in md.disasm(data[start:end], start):
+                      marker = "  <== target" if ins.address == base else ""
+                      out.write(f"{ins.address:08X}: {ins.bytes.hex(' '):<12} {ins.mnemonic:<8} {ins.op_str}{marker}\n")
+                  if base + 4 > len(data):
+                      out.write("Target offset is outside the extracted file.\n")
+          print(Path("work/bloodmoon-analysis.txt").read_text(encoding="utf-8"))
+          PY
+          python3 work/analyze.py
+
+      - name: Upload analysis report
+        uses: actions/upload-artifact@v4
+        with:
+          name: totk-1.1.0-bloodmoon-analysis
+          path: work/bloodmoon-analysis.txt
+          if-no-files-found: error
+          retention-days: 7
