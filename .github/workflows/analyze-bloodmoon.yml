@@ -21,20 +21,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y p7zip-full python3-pip
-          python3 -m pip install --break-system-packages capstone
+          python3 -m pip install --break-system-packages capstone lz4
 
       - name: Extract main.7z
         run: |
           mkdir -p work
           7z x main.7z -owork -y
-          echo "Extracted files:"
           find work -type f -printf '%p %s bytes\n' | sort
 
-      - name: Disassemble target regions
+      - name: Map NSO memory offsets and disassemble
         run: |
           cat > work/analyze.py <<'PY'
           from pathlib import Path
-          import hashlib
+          import hashlib, struct
+          import lz4.block
           from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
           root = Path("work")
@@ -43,26 +43,66 @@ jobs:
               candidates = [p for p in root.rglob("*") if p.is_file() and p.stat().st_size > 10_000_000]
           if not candidates:
               raise SystemExit("Could not identify the extracted main executable.")
-
-          target = max(candidates, key=lambda p: p.stat().st_size)
-          data = target.read_bytes()
+          path = max(candidates, key=lambda p: p.stat().st_size)
+          raw = path.read_bytes()
+          targets = (0x027F8D10, 0x02810D50)
           md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-          md.detail = True
 
-          with open("work/bloodmoon-analysis.txt", "w", encoding="utf-8") as out:
-              out.write(f"Input: {target}\nSize: {len(data)} bytes\nSHA256: {hashlib.sha256(data).hexdigest()}\n")
-              out.write("Offsets below are file offsets, interpreted as AArch64 instructions.\n")
-              for base in (0x027F8D10, 0x02810D50):
-                  out.write(f"\n===== 0x{base:08X} (±0x80 bytes) =====\n")
-                  start = max(0, base - 0x80)
-                  end = min(len(data), base + 0x80)
-                  start -= start % 4
-                  for ins in md.disasm(data[start:end], start):
-                      marker = "  <== target" if ins.address == base else ""
-                      out.write(f"{ins.address:08X}: {ins.bytes.hex(' '):<12} {ins.mnemonic:<8} {ins.op_str}{marker}\n")
-                  if base + 4 > len(data):
-                      out.write("Target offset is outside the extracted file.\n")
-          print(Path("work/bloodmoon-analysis.txt").read_text(encoding="utf-8"))
+          def nso_segments(blob):
+              if blob[:4] != b"NSO0":
+                  return None
+              flags = struct.unpack_from("<I", blob, 0x0C)[0]
+              segs = []
+              names = ("text", "rodata", "data")
+              for i, name in enumerate(names):
+                  h = 0x10 + i * 0x10
+                  file_off, mem_off, dec_size = struct.unpack_from("<III", blob, h)
+                  comp_size = struct.unpack_from("<I", blob, 0x60 + i * 4)[0]
+                  packed = blob[file_off:file_off + comp_size]
+                  if flags & (1 << i):
+                      unpacked = lz4.block.decompress(packed, uncompressed_size=dec_size)
+                  else:
+                      unpacked = packed[:dec_size]
+                  segs.append((name, mem_off, dec_size, unpacked))
+              return segs
+
+          segments = nso_segments(raw)
+          report = []
+          report.append(f"Input: {path}")
+          report.append(f"Size: {len(raw)} bytes")
+          report.append(f"SHA256: {hashlib.sha256(raw).hexdigest()}")
+          report.append(f"Header: {raw[:4]!r}")
+          if segments:
+              report.append("Detected NSO0; target values are mapped as segment memory offsets.")
+              for name, mem, size, blob in segments:
+                  report.append(f"{name}: memory=0x{mem:X} size=0x{size:X} ({size} bytes)")
+          else:
+              report.append("Not an NSO0 file. Treating target values as raw file offsets; if these are module-relative addresses, a correct executable/container is still needed.")
+
+          for addr in targets:
+              report.append(f"\n===== TARGET 0x{addr:08X} =====")
+              found = None
+              if segments:
+                  for name, mem, size, blob in segments:
+                      if mem <= addr and addr + 4 <= mem + size:
+                          found = (name, addr - mem, blob)
+                          break
+              elif addr + 4 <= len(raw):
+                  found = ("raw", addr, raw)
+              if not found:
+                  report.append("No matching executable segment contains this address.")
+                  continue
+              name, off, blob = found
+              report.append(f"Mapped segment={name}, segment_offset=0x{off:X}")
+              start = max(0, off - 0x80) & ~3
+              end = min(len(blob), off + 0x80)
+              for ins in md.disasm(blob[start:end], start):
+                  marker = "  <== TARGET" if ins.address == off else ""
+                  report.append(f"{ins.address:08X}: {ins.bytes.hex(' '):<12} {ins.mnemonic:<8} {ins.op_str}{marker}")
+
+          text = "\n".join(report) + "\n"
+          Path("work/bloodmoon-analysis.txt").write_text(text, encoding="utf-8")
+          print(text)
           PY
           python3 work/analyze.py
 
